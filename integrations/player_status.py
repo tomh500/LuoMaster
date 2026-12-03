@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import struct
 import sys
+import time
 
 
 def varint(number):
@@ -40,10 +42,11 @@ async def proxy_players(host, port):
             json_size, prefix_size = await read_varint(reader)
             if json_size != packet_size - 1 - prefix_size:
                 raise ValueError("invalid status payload length")
-            online = json.loads(await reader.readexactly(json_size))["players"]["online"]
-            if type(online) is not int or not 0 <= online <= 100000:
-                raise ValueError("invalid online player count")
-            return online
+            players = json.loads(await reader.readexactly(json_size))["players"]
+            online, capacity = players["online"], players["max"]
+            if any(type(value) is not int or not 0 <= value <= 100000 for value in (online, capacity)):
+                raise ValueError("invalid proxy player counts")
+            return online, capacity
         finally:
             writer.close()
 
@@ -70,16 +73,29 @@ async def total_players(proxies):
     unavailable = sum(isinstance(result, Exception) for result in results)
     if unavailable:
         return {"error": "proxy_unavailable", "proxy_count": len(proxies), "unavailable_proxies": unavailable}
-    return {"online_players": sum(results), "proxy_count": len(proxies)}
+    return {"online_players": sum(online for online, _ in results),
+            "max_players": sum(capacity for _, capacity in results),
+            "proxy_count": len(proxies)}
 
 
 async def serve(socket_path, proxies):
+    revision = {"commit": os.environ["LUOMASTER_GIT_COMMIT"],
+                "count": int(os.environ["LUOMASTER_GIT_COMMIT_COUNT"])}
+    lock = asyncio.Lock()
+    status = {}
+    expires_at = 0
+
     async def handle(reader, writer):
+        nonlocal status, expires_at
         try:
             async with asyncio.timeout(3):
                 if await reader.readexactly(8) != b"players\n":
                     return
-                writer.write(json.dumps(await total_players(proxies)).encode() + b"\n")
+                async with lock:
+                    if time.monotonic() >= expires_at:
+                        status = await total_players(proxies)
+                        expires_at = time.monotonic() + 3
+                writer.write(json.dumps({**status, "revision": revision}).encode() + b"\n")
                 await writer.drain()
         except (OSError, EOFError, TimeoutError):
             pass
